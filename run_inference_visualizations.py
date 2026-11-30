@@ -116,12 +116,25 @@ def _fbp_raw_patch(test_ds, g_idx, stride):
     return np.transpose(img, (1, 2, 0)), f"{img_stem} x={x} y={y}"
 
 
+def _sar_rgb_composite(img_tensor):
+    """Copy of train_e2e_reben_sar._sar_rgb_composite (copied rather than imported to avoid
+    pulling in the training module). Synthetic false-colour RGB for a 2-channel (VV, VH) SAR
+    patch: R=VV, G=VH, B=VV-VH, each channel min-max normalised independently. Not a
+    natural-colour image - always labelled as such wherever it's plotted."""
+    arr = img_tensor.cpu().numpy() if hasattr(img_tensor, "cpu") else np.asarray(img_tensor)
+    vv, vh = arr[0], arr[1]
+    channels = [vv, vh, vv - vh]
+    normed = [(ch - ch.min()) / (ch.max() - ch.min() + 1e-10) for ch in channels]
+    return np.stack(normed, axis=-1)  # [H, W, 3]
+
+
 def _reben_raw_patch(raw_input, dataset_kind):
     """reBEN/SAR test datasets return the model's own input tensor directly (no separate raw-
     image file to look up) - denormalise it for display. SAR is 2-channel VV/VH with no natural
-    RGB rendering, so it's skipped (returns None) rather than faking a false-colour composite."""
+    RGB rendering, so it gets the same R=VV G=VH B=VV-VH false-colour composite the SAR
+    training-end panels use."""
     if dataset_kind == "reben_sar":
-        return None
+        return _sar_rgb_composite(raw_input)
     img = raw_input.cpu().numpy()
     img = (img - img.min()) / (img.max() - img.min() + 1e-10)
     return np.transpose(img, (1, 2, 0))
@@ -272,7 +285,7 @@ def main():
             else:
                 features = get_encoder_representation_partial(raw_input, encoder_model, waves=waves)
                 raw_patch = _reben_raw_patch(raw_input[0], args.dataset)
-                patch_info = f"patch_{g_idx}"
+                patch_info = f"patch_{g_idx}" + (" (R=VV G=VH B=VV-VH)" if args.dataset == "reben_sar" else "")
 
             alphas = student(features)
             total_ent, aleatoric, epistemic, alpha0, pred_class = _student_uncertainty_full(alphas)
