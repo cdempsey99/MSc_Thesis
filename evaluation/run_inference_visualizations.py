@@ -30,12 +30,12 @@ import time, same as every other script in this project.
 Usage (FBP, student-only):
     export OUT_DIR=/beegfs/scratch/callumdempsey/results
     export SCRATCH_DATA=/beegfs/scratch/callumdempsey/data/fbp
-    python run_inference_visualizations.py --dataset fbp \
+    python -m evaluation.run_inference_visualizations --dataset fbp \
         --data_dir $OUT_DIR --checkpoint_path .../AS4_..._final_student_....pth \
         --decoder_embed_dim 512 --num_vis 40 --run_name AS4_fbp_corrected_inference
 
 Usage (reBEN, student + teacher):
-    python run_inference_visualizations.py --dataset reben \
+    python -m evaluation.run_inference_visualizations --dataset reben \
         --s2_root ... --ref_root ... --metadata_path ... \
         --checkpoint_path .../..._last_student.pth \
         --encoder_checkpoint_path .../..._last_encoder.pth \
@@ -56,7 +56,7 @@ from configs.config import BASE_OUT
 from utils.misc import log_msg, get_decoder_output_maps, _select_visualization_patches
 from utils.visualisation import visualise_all_metrics, visualise_student_uncertainty
 from models.ensemble import StudentHead
-from posthoc_ensemble_reben import InferredDecoder
+from models.inferred_decoder import InferredDecoder
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 

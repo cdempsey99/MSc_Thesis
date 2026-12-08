@@ -36,7 +36,7 @@ Decoder-only, in fp32 like FBP training. Variational-bottleneck checkpoints are 
 Forward passes only, so it runs fine on the older tesla cards, away from the main training jobs:
     sbatch -J lmc -p TestAndBuild,gpu_short --gres=gpu:tesla:1 --mem=32G --cpus-per-task=8 --time=03:00:00 \
         -o ~/logs/lmc_%j.out --wrap "cd ~/MSc_Thesis && export OUT_DIR=/home/users/c/callumdempsey/results && \
-        /beegfs/scratch/callumdempsey/miniconda/envs/thesis_env/bin/python3 -u linear_mode_connectivity.py \
+        /beegfs/scratch/callumdempsey/miniconda/envs/thesis_env/bin/python3 -u -m evaluation.linear_mode_connectivity \
         --run_a <stem_A> --run_b <stem_B> --tag <name> --clay_native_forward --clay_normalise_s2 \
         --metadata_path .../metadata.parquet --s2_root .../BigEarthNet-S2 --ref_root .../Reference_Maps"
 """
@@ -58,7 +58,7 @@ from torch.utils.data import DataLoader, Subset
 
 from configs.config import CHECKPOINT_DIR
 from models.encoder import get_encoder_representation_partial
-from reeval_auroc import load_models, load_models_fbp, _miou
+from evaluation.reeval_auroc import load_models, load_models_fbp, _miou
 from utils.dataset_e2e import load_reben_splits, ReBENRawDataset
 from utils.misc import log_msg, FocalLoss
 

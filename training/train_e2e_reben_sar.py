@@ -15,34 +15,33 @@ import gc
 import matplotlib.pyplot as plt
 import rasterio
 from rasterio.windows import Window
-import math
-from scipy.stats import spearmanr
 
 from utils.misc import (log_msg, save_checkpoint, FocalLoss, js_divergence_loss, pearson_diversity_loss,
-                        orthogonality_loss, endd_loss, get_temperature, resume_student_cosine, evaluate_error_localization,
-                        ensemble_uncertainty_and_pred, dirichlet_uncertainty_and_pred,
-                        _select_visualization_patches, auroc_pixels_per_batch, auroc_pixel_sample,
-                        HeadLossTracker)
-from utils.dataset_e2e import load_reben_splits, ReBENRawDataset
-S2_WAVES = ReBENRawDataset.WAVELENGTHS  # [0.6646, 0.5598, 0.4924] μm — S2 B04/B03/B02
+                        orthogonality_loss, evaluate_error_localization, ensemble_uncertainty_and_pred,
+                        endd_loss, get_temperature, resume_student_cosine, dirichlet_uncertainty_and_pred,
+                        _select_visualization_patches, auroc_pixels_per_batch, auroc_pixel_sample, HeadLossTracker)
+from utils.dataset_e2e import load_reben_sar_splits, ReBENSARRawDataset
+S1_WAVES = ReBENSARRawDataset.WAVELENGTHS  # [3.5, 4.0] μm — Clay metadata.yaml nominal SAR values
+import math
+from scipy.stats import spearmanr
 from utils.visualisation import (plot_loss_curves, visualise_all_metrics, plot_confusion_matrix,
                                  plot_reliability_diagram, visualise_student_uncertainty)
-from models.ensemble import DecoderEnsemble, StudentHead, VariationalBottleneck, VBEvalWrapper
+from models.ensemble import DecoderEnsemble, StudentHead
 from models.encoder import (
     initialize_clay_encoder_partial_unfreeze,
     get_encoder_representation_partial,
     REBEN_GSD,
 )
 from utils.misc import get_decoder_output_maps
-from utils.training import _ensemble_forward
-from profile_flops import ensure_flops_profile, start_compute_tracking, record_compute_cost
+from utils.profile_flops import ensure_flops_profile, start_compute_tracking, record_compute_cost
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 class _WithIndex(torch.utils.data.Dataset):
     """Wraps a dataset so each item also returns its index - needed by --head_mask_mode fixed to
-    look up a patch's permanent head assignment. Module-level so DataLoader workers can pickle it."""
+    look up a patch's permanent head assignment. Module-level so DataLoader workers can pickle it.
+    Same as train_e2e_reben.py."""
     def __init__(self, ds):
         self.ds = ds
 
@@ -77,22 +76,22 @@ def _bn_restore(module, snapshot):
             m.running_var.copy_(var)
 
 
-def train_e2e_reben(args):
+def train_e2e_reben_sar(args):
     run_name = f"{args.run_name}_{time.strftime('%Y%m%d_%H%M')}"
     log_msg(f"Run name: {run_name}")
-    log_msg(f"Running reBEN E2E training with inputs:\n {vars(args)}")
+    log_msg(f"Running reBEN SAR E2E training with inputs:\n {vars(args)}")
 
-    # 1. Data — official splits from metadata.parquet
-    train_ds, val_ds, test_ds = load_reben_splits(
+    # 1. Data — official splits from metadata.parquet, paired via s1_name
+    train_ds, val_ds, test_ds = load_reben_sar_splits(
         metadata_path=args.metadata_path,
-        s2_root=args.s2_root,
+        s1_root=args.s1_root,
         ref_root=args.ref_root,
         exclude_snow=not args.include_snow,
         exclude_cloud=not args.include_cloud,
         max_patches=args.max_patches,
         max_val_patches=args.max_val_patches,
-        exclude_countries=getattr(args, "exclude_countries", None),
-        clay_normalise=args.clay_normalise_s2,
+        despeckle=args.despeckle,
+        lee_filter_despeckle=args.lee_filter,
     )
 
     # persistent_workers avoids respawning num_workers processes at the start of every epoch -
@@ -104,9 +103,8 @@ def train_e2e_reben(args):
                               shuffle=True, num_workers=args.num_workers, pin_memory=True,
                               persistent_workers=persistent)
 
-    # Per-head sample masks (Bootstrapped-DQN-style, Osband et al. 2016): each head's task loss only
-    # counts the patches its mask selects, so heads learn from different subsets despite sharing one
-    # encoder pass. p=1 (default) = every head trains on every patch, i.e. the original behaviour.
+    # Per-head sample masks (Bootstrapped-DQN-style, Osband et al. 2016), as in train_e2e_reben.py:
+    # each head's task loss only counts the patches its mask selects. p=1 (default) = original behaviour.
     use_head_masks = args.head_mask_prob < 1.0
     fixed_head_masks = None
     if use_head_masks:
@@ -145,13 +143,6 @@ def train_e2e_reben(args):
     if args.architecture_variation:
         log_msg(f"Per-head architecture variation enabled - refine_blocks: {decoder.refine_block_counts}, embed_dim: {decoder.head_embed_dims}")
 
-    bottleneck = None
-    if args.use_variational_bottleneck:
-        bottleneck = VariationalBottleneck(channels=1024, num_heads=args.ensemble_size, sigma_prior=args.sigma_prior)
-        bottleneck.to(DEVICE)
-        log_msg(f"VariationalBottleneck enabled (sigma_prior={args.sigma_prior}, lam_kl={args.lam_kl})")
-    eval_model = VBEvalWrapper(decoder, bottleneck) if bottleneck is not None else decoder
-
     student_model = None
     student_optimizer = None
     student_scheduler = None
@@ -169,14 +160,14 @@ def train_e2e_reben(args):
 
     flops_profile = ensure_flops_profile(
         config={
-            "dataset": "reben",
+            "dataset": "reben_sar",
             "encoder_type": "finetuned",
             "n_unfrozen_blocks": args.n_unfrozen_blocks,
             "ensemble_size": args.ensemble_size,
             "decoder_embed_dim": args.decoder_embed_dim,
             "num_classes": args.num_classes,
             "architecture_variation": args.architecture_variation,
-            "in_channels": 3,
+            "in_channels": 2,
             "batch_size": args.batch_size,
             "include_student": args.train_student,
             "diversity_methods": args.diversity_methods,
@@ -184,34 +175,24 @@ def train_e2e_reben(args):
         decoder=decoder,
         student=student_model,
         encoder=encoder_model,
-        waves=S2_WAVES,
+        waves=S1_WAVES,
     )
 
     # 3. Optimiser with differential LRs
     trainable_enc = [p for p in encoder_model.parameters() if p.requires_grad]
-    optimizer_param_groups = [
+    # fused=True runs the whole AdamW update as a few multi-tensor CUDA kernels instead of a
+    # loop of small per-parameter kernels (see train_e2e_reben.py, profiled ~4.8ms/step unfused).
+    optimizer = torch.optim.AdamW([
         {'params': trainable_enc,         'lr': args.lr_encoder, 'weight_decay': 0.01},
         {'params': decoder.parameters(),  'lr': args.lr_decoder, 'weight_decay': 0.05},
-    ]
-    if bottleneck is not None:
-        optimizer_param_groups.append({'params': bottleneck.parameters(), 'lr': args.lr_decoder, 'weight_decay': 0.05})
-    # fused=True runs the whole AdamW update as a few multi-tensor CUDA kernels instead of a
-    # loop of small per-parameter kernels (profiled ~4.8ms/step on the unfused version).
-    optimizer = torch.optim.AdamW(optimizer_param_groups, fused=True)
+    ], fused=True)
 
     def warmup_lambda(epoch):
         return min(1.0, float(epoch + 1) / float(max(1, args.warmup_epochs)))
 
     # --lr_schedule cosine: same linear warmup, then cosine decay from the base lr (reached on the
-    # last warmup epoch) to lr_min_ratio * base on the final epoch. Every run follows the identical
-    # lr path, unlike plateau halving, which fired at different epochs (or never) between repeats of
-    # the same config and was the main confounder in the 01-02/10 noise runs. lambda(k) is the lr
-    # factor for 0-indexed epoch k, matching warmup_lambda's convention.
-    # Extensions: 'end' is the original planned length, saved in the last checkpoint. Resuming at or
-    # past it with a larger --num_epochs sets 'restart' to the resume epoch: a deliberate SGDR warm
-    # restart (base lr, then a fresh cosine to the floor over the added epochs), as FBP's
-    # _restart_cosine and the student's resume_student_cosine already do. Without this the curve
-    # would be redrawn over the new length and the lr would jump to wherever it landed mid-curve.
+    # last warmup epoch) to lr_min_ratio * base on the final epoch - identical to train_e2e_reben.py,
+    # including the SGDR-style warm restart when an extension resumes at/past the planned length.
     cosine_state = {'end': args.num_epochs, 'restart': None}
 
     def _cosine(t):
@@ -275,12 +256,6 @@ def train_e2e_reben(args):
                 scaler.load_state_dict(ckpt['scaler_state_dict'])
             if ckpt.get('lr_schedule') == "cosine":
                 saved_lr_plan = (ckpt.get('lr_schedule_num_epochs'), ckpt.get('lr_schedule_restart_epoch'))
-            if bottleneck is not None:
-                if ckpt.get('bottleneck_state_dict') is not None:
-                    bottleneck.load_state_dict(ckpt['bottleneck_state_dict'])
-                    log_msg("Resumed VariationalBottleneck weights")
-                else:
-                    log_msg("WARNING: --use_variational_bottleneck set but checkpoint has no saved bottleneck state — bottleneck starting fresh")
         if encoder_ckpt and encoder_ckpt.exists():
             log_msg(f"Resuming encoder from {encoder_ckpt}...")
             enc_ckpt = torch.load(encoder_ckpt, map_location=DEVICE)
@@ -344,17 +319,11 @@ def train_e2e_reben(args):
                     f"(lr={student_optimizer.param_groups[0]['lr']:.2e})")
 
     if args.compile:
-        # Wrap the actual invoked submodule (encoder_model.model.encoder.transformer), not
-        # encoder_model itself - get_encoder_representation_partial calls the transformer
-        # submodule directly, bypassing encoder_model's own forward(), so compiling the outer
-        # wrapper would silently do nothing. Applied after resume so we compile the already-
-        # loaded weights, not compile-then-load. Default mode only - reduce-overhead (CUDA
-        # graphs) hangs when combined with torch.profiler and was never re-tested without it,
-        # so not used here without further verification.
-        # nn.Module.compile() compiles in place rather than returning a torch.compile wrapper -
-        # the wrapper prefixes every state_dict key with "_orig_mod.", which made checkpoints from
-        # compiled runs unloadable into uncompiled models (the encoder's strict=False load would
-        # even skip the fine-tuned transformer weights silently).
+        # Same scope as train_e2e_reben.py: wrap the submodule get_encoder_representation_partial
+        # actually calls (not the outer encoder_model wrapper), after resume so the loaded weights
+        # are what gets compiled. Default mode only - reduce-overhead hung under torch.profiler.
+        # In-place nn.Module.compile(), not the torch.compile() wrapper - keeps state_dict keys
+        # free of the "_orig_mod." prefix so checkpoints stay loadable into uncompiled models.
         log_msg("Compiling encoder transformer and decoder (mode=default)...")
         encoder_model.model.encoder.transformer.compile()
         decoder.compile()
@@ -367,8 +336,6 @@ def train_e2e_reben(args):
 
     # Built once rather than per batch - the trainable set doesn't change during training.
     clip_params = [p for p in encoder_model.parameters() if p.requires_grad] + list(decoder.parameters())
-    if bottleneck is not None:
-        clip_params += list(bottleneck.parameters())
 
     for epoch in range(start_epoch, args.num_epochs):
         log_msg(f"Starting epoch {epoch + 1}...")
@@ -393,8 +360,6 @@ def train_e2e_reben(args):
             block.train()
         transformer.norm.train()
         decoder.train()
-        if bottleneck is not None:
-            bottleneck.train()
 
         train_phase_start = time.perf_counter()
         for batch_imgs, batch_masks, batch_idx in train_loader:
@@ -407,8 +372,8 @@ def train_e2e_reben(args):
             head_tracker.begin_batch()
 
             with torch.cuda.amp.autocast():
-                features = get_encoder_representation_partial(batch_imgs, encoder_model, waves=S2_WAVES)
-                all_preds, kl_loss, mean_std = _ensemble_forward(decoder, features, bottleneck)
+                features = get_encoder_representation_partial(batch_imgs, encoder_model, waves=S1_WAVES)
+                all_preds = decoder(features)
 
                 if use_head_masks:
                     if fixed_head_masks is not None:
@@ -420,7 +385,7 @@ def train_e2e_reben(args):
                 for head_idx in range(decoder.M):
                     if use_head_masks:
                         sel = head_masks[head_idx]
-                        if not sel.any():  # vanishingly rare at p=0.5, batch 32: head simply skips this step
+                        if not sel.any():  # vanishingly rare at p>=0.5, batch 16+: head simply skips this step
                             continue
                         head_loss = criterion(all_preds[head_idx][sel], batch_masks[sel])
                     else:
@@ -440,8 +405,6 @@ def train_e2e_reben(args):
             div_loss_orth = torch.tensor(0.0, device=DEVICE)
 
             if "jsd" in args.diversity_methods:
-                # No per-pair empty_cache here (see js_divergence_loss); launch scripts set
-                # PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to handle fragmentation instead.
                 div_loss_jsd = js_divergence_loss(all_preds.float(), release_cache=False)
             if "pearson" in args.diversity_methods:
                 div_loss_pearson = pearson_diversity_loss(all_preds.float())
@@ -451,8 +414,7 @@ def train_e2e_reben(args):
             total_loss = task_loss \
                 + args.lam_jsd * div_loss_jsd \
                 + args.lam_pearson * div_loss_pearson \
-                + args.lam_orth * div_loss_orth \
-                + args.lam_kl * kl_loss
+                + args.lam_orth * div_loss_orth
 
             if not torch.isfinite(total_loss):
                 _bn_restore(decoder, bn_snapshot)
@@ -523,8 +485,6 @@ def train_e2e_reben(args):
         # Validation
         encoder_model.eval()
         decoder.eval()
-        if bottleneck is not None:
-            bottleneck.eval()
         if student_model is not None:
             student_model.eval()
         val_loss = 0
@@ -534,8 +494,8 @@ def train_e2e_reben(args):
                 v_imgs  = v_imgs.to(DEVICE)
                 v_masks = v_masks.to(DEVICE).long()
                 with torch.cuda.amp.autocast():
-                    features = get_encoder_representation_partial(v_imgs, encoder_model, waves=S2_WAVES)
-                    all_preds = eval_model(features)
+                    features = get_encoder_representation_partial(v_imgs, encoder_model, waves=S1_WAVES)
+                    all_preds = decoder(features)
                     total_val_loss = 0
                     val_head_losses = []
                     for head_idx in range(decoder.M):
@@ -582,8 +542,7 @@ def train_e2e_reben(args):
         if avg_val_loss < best_val_loss:
             best_val_loss = avg_val_loss
             save_checkpoint({'epoch': epoch + 1, 'model_state_dict': decoder.state_dict(),
-                             'optimizer_state_dict': optimizer.state_dict(),
-                             'bottleneck_state_dict': bottleneck.state_dict() if bottleneck is not None else None},
+                             'optimizer_state_dict': optimizer.state_dict()},
                             str(CHECKPOINT_DIR), filename=f"{run_name}_best_decoder.pth")
             save_checkpoint({'epoch': epoch + 1, 'encoder_state_dict': encoder_model.state_dict()},
                             str(CHECKPOINT_DIR), filename=f"{run_name}_best_encoder.pth")
@@ -597,8 +556,7 @@ def train_e2e_reben(args):
                              'lr_schedule': args.lr_schedule,
                              'lr_schedule_num_epochs': args.num_epochs,
                              'lr_schedule_restart_epoch': cosine_state['restart'],
-                             'scaler_state_dict': scaler.state_dict(),
-                             'bottleneck_state_dict': bottleneck.state_dict() if bottleneck is not None else None},
+                             'scaler_state_dict': scaler.state_dict()},
                             str(CHECKPOINT_DIR), filename=f"{run_name}_last_decoder.pth")
             save_checkpoint({'epoch': epoch + 1, 'encoder_state_dict': encoder_model.state_dict()},
                             str(CHECKPOINT_DIR), filename=f"{run_name}_last_encoder.pth")
@@ -614,10 +572,10 @@ def train_e2e_reben(args):
 
         # --snapshot_epochs: permanent copies of the weights at the listed epochs (never overwritten), named so
         # reeval_auroc.py can score them with the stem <run_name>_ep<N>. Weights only, no optimizer state.
+        # Same as train_e2e_reben.py.
         if args.snapshot_epochs and (epoch + 1) in args.snapshot_epochs:
             snap = f"{run_name}_ep{epoch + 1}"
-            save_checkpoint({'epoch': epoch + 1, 'model_state_dict': decoder.state_dict(),
-                             'bottleneck_state_dict': bottleneck.state_dict() if bottleneck is not None else None},
+            save_checkpoint({'epoch': epoch + 1, 'model_state_dict': decoder.state_dict()},
                             str(CHECKPOINT_DIR), filename=f"{snap}_decoder.pth")
             save_checkpoint({'epoch': epoch + 1, 'encoder_state_dict': encoder_model.state_dict()},
                             str(CHECKPOINT_DIR), filename=f"{snap}_encoder.pth")
@@ -634,8 +592,7 @@ def train_e2e_reben(args):
     # Final save
     timestamp = time.strftime("%Y%m%d_%H%M")
     save_checkpoint({'epoch': args.num_epochs, 'model_state_dict': decoder.state_dict(),
-                     'optimizer_state_dict': optimizer.state_dict(),
-                     'bottleneck_state_dict': bottleneck.state_dict() if bottleneck is not None else None},
+                     'optimizer_state_dict': optimizer.state_dict()},
                     str(CHECKPOINT_DIR), filename=f"{run_name}_final_decoder_{timestamp}.pth")
     save_checkpoint({'epoch': args.num_epochs, 'encoder_state_dict': encoder_model.state_dict()},
                     str(CHECKPOINT_DIR), filename=f"{run_name}_final_encoder_{timestamp}.pth")
@@ -657,8 +614,6 @@ def train_e2e_reben(args):
     elif best_decoder_path.exists():
         ckpt = torch.load(best_decoder_path, map_location=DEVICE)
         decoder.load_state_dict(ckpt['model_state_dict'])
-        if bottleneck is not None and ckpt.get('bottleneck_state_dict') is not None:
-            bottleneck.load_state_dict(ckpt['bottleneck_state_dict'])
     best_encoder_path = CHECKPOINT_DIR / f"{run_name}_best_encoder.pth"
     if args.eval_checkpoint != "final" and best_encoder_path.exists():
         enc_ckpt = torch.load(best_encoder_path, map_location=DEVICE)
@@ -670,16 +625,16 @@ def train_e2e_reben(args):
             student_model.load_state_dict(student_ckpt['model_state_dict'])
 
     log_msg("Running evaluation...")
-    evaluate_test_set_reben(encoder_model, eval_model, test_loader, args, run_name=f"{run_name}_teacher")
+    evaluate_test_set_reben_sar(encoder_model, decoder, test_loader, args, run_name)
     if student_model is not None:
-        evaluate_student_test_set_reben(encoder_model, student_model, test_loader, args, run_name=f"{run_name}_student")
-        evaluate_uncertainty_correlation_reben(encoder_model, eval_model, student_model, test_loader, args,
-                                              run_name=f"{run_name}_student")
+        evaluate_student_test_set_reben_sar(encoder_model, student_model, test_loader, args, run_name=f"{run_name}_student")
+        evaluate_uncertainty_correlation_reben_sar(encoder_model, decoder, student_model, test_loader, args,
+                                                   run_name=f"{run_name}_student")
 
     def _teacher_forward(imgs):
         with torch.cuda.amp.autocast():
-            features = get_encoder_representation_partial(imgs, encoder_model, waves=S2_WAVES)
-            return eval_model(features)
+            features = get_encoder_representation_partial(imgs, encoder_model, waves=S1_WAVES)
+            return decoder(features)
 
     evaluate_error_localization(
         lambda imgs: ensemble_uncertainty_and_pred(_teacher_forward(imgs), args.num_classes),
@@ -689,7 +644,7 @@ def train_e2e_reben(args):
     if student_model is not None:
         def _student_forward(imgs):
             with torch.cuda.amp.autocast():
-                features = get_encoder_representation_partial(imgs, encoder_model, waves=S2_WAVES)
+                features = get_encoder_representation_partial(imgs, encoder_model, waves=S1_WAVES)
                 return student_model(features)
 
         evaluate_error_localization(
@@ -700,7 +655,21 @@ def train_e2e_reben(args):
     return decoder, encoder_model, student_model
 
 
-def evaluate_test_set_reben(encoder_model, decoder, test_loader, args, run_name):
+def _sar_rgb_composite(img_tensor):
+    """Synthetic RGB composite for a 2-channel (VV, VH) SAR patch, for the illustrative
+    qualitative figures only — R=VV, G=VH, B=VV-VH, a standard SAR false-color convention
+    (VV-VH highlights vegetation/surface-type contrast that neither raw band shows alone).
+    Not a natural-color image — always labelled as such wherever it's plotted. Each channel
+    is normalised independently since VV-VH has a different natural range than either raw band.
+    """
+    arr = img_tensor.cpu().numpy() if hasattr(img_tensor, "cpu") else np.asarray(img_tensor)
+    vv, vh = arr[0], arr[1]
+    channels = [vv, vh, vv - vh]
+    normed = [(ch - ch.min()) / (ch.max() - ch.min() + 1e-10) for ch in channels]
+    return np.stack(normed, axis=-1)  # [H, W, 3]
+
+
+def evaluate_test_set_reben_sar(encoder_model, decoder, test_loader, args, run_name):
     encoder_model.eval()
     decoder.eval()
 
@@ -722,17 +691,17 @@ def evaluate_test_set_reben(encoder_model, decoder, test_loader, args, run_name)
     # Seeded uniform pixel sample from every batch (see utils.misc.auroc_pixel_sample) - was first 2M pixels
     auroc_per_batch = auroc_pixels_per_batch(test_loader)
     auroc_gen = torch.Generator().manual_seed(0)
-    n_pairs = decoder.M * (decoder.M - 1) // 2
-    head_conf_matrices = [np.zeros((num_classes, num_classes), dtype=np.int64) for _ in range(decoder.M)]
-    # Decision-level diversity counts over all labelled pixels, kept on GPU until the end:
-    # pairwise disagreements, pairwise double-faults (both heads wrong), per-head errors,
-    # ensemble errors, and pixels where at least one head is right (oracle).
+    # Decision-level diversity counts over all labelled pixels (as in evaluate_test_set_reben), kept on
+    # GPU until the end: pairwise disagreements, pairwise double-faults (both heads wrong), per-head
+    # errors, ensemble errors, and pixels where at least one head is right (oracle).
     div_pixels = 0
     pair_disagree = torch.zeros(decoder.M, decoder.M, device=DEVICE)
     pair_double_fault = torch.zeros(decoder.M, decoder.M, device=DEVICE)
     head_errors = torch.zeros(decoder.M, device=DEVICE)
     ens_errors = torch.zeros((), device=DEVICE)
     oracle_correct = torch.zeros((), device=DEVICE)
+    n_pairs = decoder.M * (decoder.M - 1) // 2
+    head_conf_matrices = [np.zeros((num_classes, num_classes), dtype=np.int64) for _ in range(decoder.M)]
     total_ent_sum = 0.0
     aleatoric_sum = 0.0
     jsd_sum = 0.0
@@ -748,7 +717,7 @@ def evaluate_test_set_reben(encoder_model, decoder, test_loader, args, run_name)
             test_imgs = test_imgs.to(DEVICE)
 
             with torch.cuda.amp.autocast():
-                features  = get_encoder_representation_partial(test_imgs, encoder_model, waves=S2_WAVES)
+                features  = get_encoder_representation_partial(test_imgs, encoder_model, waves=S1_WAVES)
                 all_preds = decoder(features)
 
             all_head_probs_f32 = torch.stack([torch.softmax(all_preds[m].float(), dim=1)
@@ -780,7 +749,6 @@ def evaluate_test_set_reben(encoder_model, decoder, test_loader, args, run_name)
                 if decoder.M > 1:
                     auroc_aleatoric.append(aleat[auroc_t].cpu().numpy())
                     auroc_epistemic.append((ent_t - aleat).clamp(min=0)[auroc_t].cpu().numpy())
-                if decoder.M > 1:
                     gt_l = test_masks_t[labelled_t]                                     # [P]
                     head_pred_l = torch.argmax(all_head_probs_f32, dim=2)[:, labelled_t]  # [M, P]
                     head_wrong_l = head_pred_l != gt_l                                  # [M, P]
@@ -815,12 +783,7 @@ def evaluate_test_set_reben(encoder_model, decoder, test_loader, args, run_name)
                         _, class_map_vis, var_map, ent_map, mi_map = get_decoder_output_maps(
                             decoder, single_feat, save_name=f"{run_name}_patch_{g_idx}"
                         )
-                        # test_imgs is already the raw (reflectance-scaled) model input for this
-                        # patch — no separate raw-file reload needed, unlike FBP's pre-baked-
-                        # embeddings pipeline where the raw image isn't otherwise available here
-                        raw_img = test_imgs[b].cpu().numpy()
-                        raw_patch = (raw_img - raw_img.min()) / (raw_img.max() - raw_img.min() + 1e-10)
-                        raw_patch = np.transpose(raw_patch, (1, 2, 0))
+                        raw_patch = _sar_rgb_composite(test_imgs[b])
 
                         patch_dir, _, _ = test_loader.dataset.get_patch_info(g_idx)
                         patch_id = Path(patch_dir).name
@@ -834,7 +797,7 @@ def evaluate_test_set_reben(encoder_model, decoder, test_loader, args, run_name)
                             hide_unlabelled=args.hide_unlabelled_pixels,
                             save_name=f"{run_name}_test_patch_{g_idx}",
                             raw_patch=raw_patch,
-                            patch_info=patch_id,
+                            patch_info=f"{patch_id} (R=VV G=VH B=VV-VH)",
                             num_classes=args.num_classes,
                         )
                         plt.close('all')
@@ -884,14 +847,10 @@ def evaluate_test_set_reben(encoder_model, decoder, test_loader, args, run_name)
     else:
         global_auroc = 0.0
 
-    # Decision-level diversity (M > 1 only; None otherwise)
-    #   normalised disagreement (Fort et al. 2019): mean pairwise fraction of pixels where two heads
-    #     predict different classes, divided by the ensemble error rate - disagreement relative to
-    #     how much room for it there is, so weaker ensembles don't look more diverse just by erring more.
-    #   error correlation ratio: per pair, double-fault rate / (e_i * e_j), averaged over pairs.
-    #     1 = independent errors (ideal for averaging), >1 = heads fail on the same pixels.
-    #     Raw double-fault would rise just because heads get weaker (masking, arch var) - this doesn't.
-    #   oracle accuracy: fraction of pixels where at least one head is right (ceiling for any combiner).
+    # Decision-level diversity (M > 1 only; None otherwise), same definitions as evaluate_test_set_reben:
+    #   normalised disagreement (Fort et al. 2019) = mean pairwise disagreement / ensemble error rate;
+    #   error correlation ratio = per pair, double-fault rate / (e_i * e_j), averaged (1 = independent);
+    #   oracle accuracy = fraction of pixels where at least one head is right.
     norm_disagreement = error_corr_ratio = oracle_acc = ens_acc_labelled = None
     auroc_epistemic_score = auroc_aleatoric_score = None
     if decoder.M > 1 and div_pixels > 0:
@@ -942,7 +901,7 @@ def evaluate_test_set_reben(encoder_model, decoder, test_loader, args, run_name)
                   if total_samples > 0 else 0.0)
     plot_reliability_diagram(bin_accs, save_name=f"{run_name}_reliability", bin_confs=bin_confs, bin_weights=bin_counts)
 
-    log_msg(f"REBEN TEST RESULTS ({patch_count} patches):")
+    log_msg(f"REBEN SAR TEST RESULTS ({patch_count} patches):")
     log_msg(f"Global mIoU: {global_miou:.4f} | fw-IoU: {fw_iou:.4f} | "
             f"Acc: {global_acc:.4f} | ECE: {global_ece:.4f} | "
             f"NLL: {global_nll:.4f} | AUROC: {global_auroc:.4f}")
@@ -964,10 +923,6 @@ def evaluate_test_set_reben(encoder_model, decoder, test_loader, args, run_name)
     os.makedirs(runs_dir, exist_ok=True)
     results = {
         "run_name": run_name,
-        "diversity_methods": args.diversity_methods,
-        "lam_jsd": args.lam_jsd,
-        "lam_pearson": args.lam_pearson,
-        "lam_orth": args.lam_orth,
         "global_miou": float(global_miou),
         "global_fwiou": fw_iou,
         "global_accuracy": float(global_acc),
@@ -984,6 +939,8 @@ def evaluate_test_set_reben(encoder_model, decoder, test_loader, args, run_name)
         "ensemble_accuracy_labelled": ens_acc_labelled,
         "auroc_epistemic": auroc_epistemic_score,
         "auroc_aleatoric": auroc_aleatoric_score,
+        "diversity_methods": args.diversity_methods,
+        "lam_jsd": args.lam_jsd,
         "per_head_miou": {f"head_{m}": v for m, v in enumerate(head_mious)},
         "num_patches": patch_count,
         "per_class_iou": {class_names[i + 1]: float(iou) for i, iou in enumerate(iou_per_class)},
@@ -997,11 +954,11 @@ def evaluate_test_set_reben(encoder_model, decoder, test_loader, args, run_name)
     return results
 
 
-def evaluate_student_test_set_reben(encoder_model, student_model, test_loader, args, run_name):
+def evaluate_student_test_set_reben_sar(encoder_model, student_model, test_loader, args, run_name):
     """
-    Evaluate a trained StudentHead (AS4) on the reBEN test split. test_loader yields
+    Evaluate a trained StudentHead (AS4) on the reBEN SAR test split. test_loader yields
     raw images (not pre-baked embeddings), so the encoder forward pass runs here first —
-    mirrors utils.misc.evaluate_student_test_set, adapted for the e2e pipeline.
+    mirrors train_e2e_reben.py's evaluate_student_test_set_reben, adapted for SAR.
     """
     encoder_model.eval()
     student_model.eval()
@@ -1040,7 +997,7 @@ def evaluate_student_test_set_reben(encoder_model, student_model, test_loader, a
             test_imgs = test_imgs.to(DEVICE)
 
             with torch.cuda.amp.autocast():
-                features = get_encoder_representation_partial(test_imgs, encoder_model, waves=S2_WAVES)
+                features = get_encoder_representation_partial(test_imgs, encoder_model, waves=S1_WAVES)
                 alphas = student_model(features)                    # [B, K, H, W]
             alphas = alphas.float()
             alpha0 = alphas.sum(dim=1, keepdim=True)                 # [B, 1, H, W]
@@ -1080,9 +1037,7 @@ def evaluate_student_test_set_reben(encoder_model, student_model, test_loader, a
                 if vis_count < 3:
                     g_idx = batch_idx * test_loader.batch_size + b
                     if g_idx in vis_global_indices:
-                        raw_img = test_imgs[b].cpu().numpy()
-                        raw_patch = (raw_img - raw_img.min()) / (raw_img.max() - raw_img.min() + 1e-10)
-                        raw_patch = np.transpose(raw_patch, (1, 2, 0))
+                        raw_patch = _sar_rgb_composite(test_imgs[b])
 
                         patch_dir, _, _ = test_loader.dataset.get_patch_info(g_idx)
                         patch_id = Path(patch_dir).name
@@ -1097,7 +1052,7 @@ def evaluate_student_test_set_reben(encoder_model, student_model, test_loader, a
                             hide_unlabelled=args.hide_unlabelled_pixels,
                             save_name=f"{run_name}_patch_{g_idx}",
                             raw_patch=raw_patch,
-                            patch_info=patch_id,
+                            patch_info=f"{patch_id} (R=VV G=VH B=VV-VH)",
                             num_classes=args.num_classes,
                         )
                         plt.close('all')
@@ -1158,7 +1113,7 @@ def evaluate_student_test_set_reben(encoder_model, student_model, test_loader, a
     mean_aleatoric = aleatoric_sum / max(uq_count, 1)
     mean_epistemic = max(mean_total_ent - mean_aleatoric, 0.0)
 
-    log_msg(f"REBEN STUDENT TEST RESULTS ({patch_count} patches):")
+    log_msg(f"REBEN SAR STUDENT TEST RESULTS ({patch_count} patches):")
     log_msg(f"Global mIoU: {global_miou:.4f} | fw-IoU: {fw_iou:.4f} | Acc: {global_acc:.4f} | "
             f"ECE: {global_ece:.4f} | NLL: {global_nll:.4f} | AUROC: {global_auroc:.4f}")
     log_msg(f"Uncertainty: total={mean_total_ent:.4f} | aleatoric={mean_aleatoric:.4f} | epistemic={mean_epistemic:.4f}")
@@ -1193,12 +1148,11 @@ def evaluate_student_test_set_reben(encoder_model, student_model, test_loader, a
     return results
 
 
-def evaluate_uncertainty_correlation_reben(encoder_model, decoder, student_model, test_loader, args, run_name):
+def evaluate_uncertainty_correlation_reben_sar(encoder_model, decoder, student_model, test_loader, args, run_name):
     """
     Compares spatial layout of teacher (ensemble) vs student (Dirichlet) uncertainty
-    maps for reBEN e2e — mirrors utils.misc.evaluate_uncertainty_correlation, adapted
-    to run the encoder once per batch and share features between teacher and student
-    rather than encoding twice.
+    maps for reBEN SAR e2e — mirrors train_e2e_reben.py's evaluate_uncertainty_correlation_reben,
+    adapted for SAR, sharing encoder features between teacher and student per batch.
     """
     encoder_model.eval()
     decoder.eval()
@@ -1218,7 +1172,7 @@ def evaluate_uncertainty_correlation_reben(encoder_model, decoder, student_model
             test_imgs = test_imgs.to(DEVICE)
 
             with torch.cuda.amp.autocast():
-                features = get_encoder_representation_partial(test_imgs, encoder_model, waves=S2_WAVES)
+                features = get_encoder_representation_partial(test_imgs, encoder_model, waves=S1_WAVES)
                 all_preds = decoder(features)          # [M, B, K, H, W], already 224x224
                 alphas = student_model(features)        # [B, K, H, W]
 
@@ -1283,7 +1237,7 @@ def evaluate_uncertainty_correlation_reben(encoder_model, decoder, student_model
     mean_alea_corr = alea_corr_sum / max(alea_corr_count, 1)
     mean_total_corr = total_corr_sum / max(total_corr_count, 1)
 
-    log_msg(f"REBEN TEACHER/STUDENT UNCERTAINTY CORRELATION ({patch_count} patches, {skipped_degenerate} degenerate skipped):")
+    log_msg(f"REBEN SAR TEACHER/STUDENT UNCERTAINTY CORRELATION ({patch_count} patches, {skipped_degenerate} degenerate skipped):")
     log_msg(f"Mean Spearman epistemic corr: {mean_epi_corr:.4f} | Mean Spearman aleatoric corr: {mean_alea_corr:.4f} | "
             f"Mean Spearman total corr: {mean_total_corr:.4f}")
 
@@ -1308,11 +1262,11 @@ def evaluate_uncertainty_correlation_reben(encoder_model, decoder, student_model
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="reBEN end-to-end partial-unfreeze training")
+    parser = argparse.ArgumentParser(description="reBEN SAR end-to-end partial-unfreeze training")
 
     # Paths
-    parser.add_argument("--s2_root",       type=str, required=True,
-                        help="Path to BigEarthNet-S2/ directory")
+    parser.add_argument("--s1_root",       type=str, required=True,
+                        help="Path to BigEarthNet-S1/ directory")
     parser.add_argument("--ref_root",      type=str, required=True,
                         help="Path to Reference_Maps/ directory")
     parser.add_argument("--metadata_path", type=str, required=True,
@@ -1323,28 +1277,23 @@ if __name__ == "__main__":
                         help="Include patches flagged as containing seasonal snow")
     parser.add_argument("--include_cloud", action="store_true",
                         help="Include patches flagged as containing cloud or shadow")
-    parser.add_argument("--exclude_countries", nargs="+", default=None,
-                        help="Drop these countries (metadata 'country' column) from train/val/test before the "
-                             "max_patches cut - held-out-country geographic-shift experiments. Default: none.")
+    parser.add_argument("--despeckle", action="store_true",
+                        help="Apply a light 3x3 median filter to VV/VH bands (in dB, before z-scoring) for speckle reduction")
+    parser.add_argument("--lee_filter", action="store_true",
+                        help="Apply an adaptive Lee speckle filter to VV/VH bands instead of the flat median filter")
 
     # Model
+    parser.add_argument("--architecture_variation", action="store_true",
+                         help="Per-head decoder architecture variation (depth/width), as in train_e2e_reben.py. "
+                              "Off by default = the original uniform heads.")
     parser.add_argument("--ensemble_size",     type=int,   default=5)
     parser.add_argument("--decoder_embed_dim", type=int,   default=512)
-    parser.add_argument("--architecture_variation", action="store_true",
-                         help="Per-head decoder architecture variation (depth/width), matching the FBP mechanism")
-    parser.add_argument("--use_variational_bottleneck", action="store_true",
-                         help="Per-head variational bottleneck between encoder and decoder heads, matching the FBP mechanism")
-    parser.add_argument("--lam_kl", type=float, default=0.0, help="Weight on the variational bottleneck's KL loss term")
-    parser.add_argument("--sigma_prior", type=float, default=1.0, help="Prior std for the variational bottleneck's KL term")
     parser.add_argument("--num_classes",       type=int,   default=20)
     parser.add_argument("--n_unfrozen_blocks", type=int,   default=4)
     parser.add_argument("--clay_native_forward", action="store_true",
                         help="Run Clay as its own Encoder.forward does: GSD-scaled position encoding, cls token, single final "
                              "norm (implies --clay_single_norm). Off by default = the original no-position-encoding path of "
                              "every existing embedding/checkpoint; a model trained with it on must be evaluated with it on.")
-    parser.add_argument("--clay_normalise_s2", action="store_true",
-                        help="z-score the S2 DN with Clay's sentinel-2-l2a band stats instead of DN/10000. Off by default = every "
-                             "existing model; a model trained with it on must be evaluated with it on.")
     parser.add_argument("--clay_single_norm", action="store_true",
                         help="Skip the second application of Clay's final LayerNorm (its transformer already applies it). "
                              "Off by default to match all existing embeddings/checkpoints; a model trained with it on "
@@ -1353,11 +1302,17 @@ if __name__ == "__main__":
     # Training
     parser.add_argument("--num_epochs",    type=int,   default=50)
     parser.add_argument("--batch_size",    type=int,   default=16)
+    parser.add_argument("--compile", action="store_true",
+                        help="Wrap the encoder transformer and decoder in torch.compile(), as in "
+                             "train_e2e_reben.py. Measured (30/09) at only ~5%% on reBEN optical once "
+                             "data loading was fixed - optional, not required for the main speedup.")
     parser.add_argument("--num_workers",   type=int,   default=8,
-                        help="DataLoader worker processes for train/val/test loaders. Found (23/09) that the "
-                             "old hardcoded 4 was leaving the job I/O-bound - nvidia-smi dmon showed the GPU "
-                             "idle ~70% of the time, bursting to 90%+ only when a batch was ready - despite "
-                             "8 CPUs being allocated per job. Default bumped to 8 to match that allocation.")
+                        help="DataLoader worker processes for train/val/test loaders. Default raised to 8 "
+                             "(from the old hardcoded 4) to match this pipeline's raw per-patch loading "
+                             "pattern, which was confirmed I/O-bound for the optical reBEN e2e script "
+                             "(train_e2e_reben.py) via nvidia-smi dmon - GPU idle ~70% of the time despite "
+                             "8 CPUs allocated. Assumed to apply here too given the identical raw-per-patch "
+                             "loading shape, not independently re-confirmed for SAR specifically.")
     parser.add_argument("--lr_encoder",   type=float, default=1e-6)
     parser.add_argument("--lr_decoder",   type=float, default=1e-4)
     parser.add_argument("--warmup_epochs", type=int,   default=5)
@@ -1368,37 +1323,27 @@ if __name__ == "__main__":
     parser.add_argument("--lr_min_ratio", type=float, default=0.01,
                         help="Cosine schedule only: final lr as a fraction of each group's base lr.")
     parser.add_argument("--hide_unlabelled_pixels", action="store_true")
-    parser.add_argument("--compile", action="store_true",
-                        help="Wrap the encoder transformer and decoder in torch.compile(). Profiled "
-                             "(29/09) at ~6.6%% real per-step speedup by fusing many small casting "
-                             "ops that autocast otherwise dispatches separately - modest, not "
-                             "dramatic, confirmed via torch.profiler before adding here. Only tested "
-                             "against the M=1/no-diversity/no-student config; bottleneck and "
-                             "student are not wrapped, scope matches what was actually profiled.")
 
     # Loss
     parser.add_argument("--use_focal_loss", action="store_true")
     parser.add_argument("--focal_gamma",    type=float, default=2.0)
 
     # Diversity
-    parser.add_argument("--diversity_methods", type=str, nargs="+", default=[], choices=["jsd", "pearson", "orthogonality"],
-                        help="One or more diversity methods to combine")
+    parser.add_argument("--diversity_methods", type=str, nargs="+", default=[], choices=["jsd", "pearson", "orthogonality"])
     parser.add_argument("--lam_jsd",     type=float, default=0.0)
+    parser.add_argument("--lam_pearson", type=float, default=0.0)
+    parser.add_argument("--lam_orth",    type=float, default=0.0)
     parser.add_argument("--head_mask_prob", type=float, default=1.0,
                         help="Per-head sample masking (Bootstrapped DQN, Osband et al. 2016): each head's task "
-                             "loss only uses a random fraction p of each batch's patches, so heads learn from "
-                             "different data despite one shared encoder pass. 1.0 = off (original behaviour).")
+                             "loss only uses a random fraction p of each batch's patches. 1.0 = off (original behaviour).")
     parser.add_argument("--head_mask_mode", type=str, default="batch", choices=["batch", "fixed"],
-                        help="batch: new random masks every batch (each head gets its own training noise but "
-                             "sees all data over an epoch). fixed: each patch is permanently assigned to a random "
-                             "subset of heads for the whole run (bagging-like: heads see different data).")
+                        help="batch: new random masks every batch. fixed: each patch is permanently assigned to a "
+                             "random subset of heads for the whole run (bagging-like).")
     parser.add_argument("--head_mask_seed", type=int, default=0,
                         help="Seed for the fixed per-patch masks, so a resume reproduces the same assignment.")
     parser.add_argument("--no_mean_logit_loss", action="store_true",
                         help="Drop the ensemble-mean (averaged-logit) term from the task loss, leaving the plain "
                              "average of per-head losses as in a standard deep ensemble.")
-    parser.add_argument("--lam_pearson", type=float, default=0.0)
-    parser.add_argument("--lam_orth",    type=float, default=0.0)
 
     # AS4 in-parallel student
     parser.add_argument("--train_student", action="store_true", help="Train AS4 StudentHead in parallel with teacher ensemble")
@@ -1418,7 +1363,7 @@ if __name__ == "__main__":
     parser.add_argument("--resume_epoch",        type=int, default=0)
 
     # Misc
-    parser.add_argument("--run_name",    type=str, default="reben_e2e")
+    parser.add_argument("--run_name",    type=str, default="reben_sar_e2e")
     parser.add_argument("--max_patches", type=int, default=None,
                         help="Limit train patches for QA runs (val/test get max_patches//5)")
     parser.add_argument("--max_val_patches", type=int, default=None,
@@ -1427,9 +1372,9 @@ if __name__ == "__main__":
                         help="best (original): reload the val-loss best decoder/encoder/student checkpoints for "
                              "evaluation. final: evaluate the final-epoch weights.")
     parser.add_argument("--snapshot_epochs", type=int, nargs="+", default=None,
-                        help="Epochs (1-based, e.g. 20 40 60) at which to keep a permanent copy of the decoder/encoder"
+                        help="Epochs (1-based, e.g. 20 40) at which to keep a permanent copy of the decoder/encoder"
                              "/student weights as <run_name>_ep<N>_*.pth, for learning-curve evaluation with "
-                             "reeval_auroc.py. Off by default.")
+                             "reeval_auroc.py --pipeline sar. Off by default.")
 
     args = parser.parse_args()
-    train_e2e_reben(args)
+    train_e2e_reben_sar(args)

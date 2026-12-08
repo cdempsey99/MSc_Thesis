@@ -24,7 +24,7 @@ GSD 10*120/224 m), SAR 2 bands (VV/VH); all with --clay_native_forward as in the
 
 Usage (one short GPU job; batch 32 = throughput, batch 1 = per-patch latency; fp32 and fp16 autocast):
     export OUT_DIR=/home/users/c/callumdempsey/results
-    python inference_cost.py --batch_sizes 32 1 --tag v100s
+    python -m evaluation.inference_cost --batch_sizes 32 1 --tag v100s
 Output: <OUT_DIR>/runs/inference_cost_<tag>.json and a printed table.
 """
 import argparse

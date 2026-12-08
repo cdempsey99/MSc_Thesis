@@ -1,7 +1,7 @@
 from models.ensemble import *
 from utils.misc import *
 from configs.config import *
-from profile_flops import ensure_flops_profile, start_compute_tracking, record_compute_cost
+from utils.profile_flops import ensure_flops_profile, start_compute_tracking, record_compute_cost
 import json
 import time
 from datetime import datetime

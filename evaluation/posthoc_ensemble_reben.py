@@ -27,7 +27,7 @@ ensemble errors where EVERY selected head is wrong (errors head disagreement can
 they all agree on the same wrong class, and the most common true->predicted class pairs among them.
 
 Usage (fine-tuned, 3 separately trained AS1 runs):
-    python posthoc_ensemble_reben.py --pipeline finetuned \
+    python -m evaluation.posthoc_ensemble_reben --pipeline finetuned \
         --s2_root $REBEN/BigEarthNet-S2 --ref_root $REBEN/Reference_Maps \
         --metadata_path $REBEN/metadata.parquet --max_patches 25000 --n_unfrozen_blocks 4 \
         --member AS1_reben_LR_cosine_run1_20261007_0610 \
@@ -36,7 +36,7 @@ Usage (fine-tuned, 3 separately trained AS1 runs):
         --run_name POSTHOC_ft_AS1x3
 
 Usage (frozen, 3 separately trained frozen AS1 runs):
-    python posthoc_ensemble_reben.py --pipeline frozen --embedding_dir $EMBED_DIR --max_patches 25000 \
+    python -m evaluation.posthoc_ensemble_reben --pipeline frozen --embedding_dir $EMBED_DIR --max_patches 25000 \
         --member AS1_frozen_reben_run1_20261007_1220 --member AS1_frozen_reben_run2_20261007_1220 \
         --member AS1_frozen_reben_run3_20261007_1220 --run_name POSTHOC_frozen_AS1x3
 """
@@ -54,41 +54,10 @@ from torch.utils.data import DataLoader
 from configs.config import CHECKPOINT_DIR, REBEN_CLASSES
 from models.ensemble import SegFormerDecoderHead
 from models.encoder import initialize_clay_encoder_partial_unfreeze
+from models.inferred_decoder import InferredDecoder  # noqa: F401 (re-exported, used below)
 from utils.misc import log_msg
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-
-# ---------------------------------------------------------------------------------------------
-# Decoder reconstruction from a checkpoint (no config needed)
-# ---------------------------------------------------------------------------------------------
-class InferredDecoder(nn.Module):
-    """Rebuilds a DecoderEnsemble's heads from its state_dict alone: number of heads, each head's
-    embed_dim and refine-block count are read off the weight shapes/keys, so arch-var and uniform
-    checkpoints both load. State-dict keys are identical to DecoderEnsemble's ('heads.i.*').
-    Dropout rates are irrelevant at eval (eval mode), so they are not reconstructed."""
-
-    def __init__(self, state_dict):
-        super().__init__()
-        head_ids = sorted({int(m.group(1)) for k in state_dict
-                           for m in [re.match(r"heads\.(\d+)\.", k)] if m})
-        heads = []
-        self.head_configs = []
-        for i in head_ids:
-            w = state_dict[f"heads.{i}.linear_fusion.weight"]
-            embed_dim, in_channels = w.shape[0], w.shape[1]
-            num_classes = state_dict[f"heads.{i}.classifier.weight"].shape[0]
-            n_extra = len({int(m.group(1)) for k in state_dict
-                           for m in [re.match(rf"heads\.{i}\.extra_refine_blocks\.(\d+)\.", k)] if m})
-            n_blocks = 1 + int(f"heads.{i}.spatial_refine2.weight" in state_dict) + n_extra
-            heads.append(SegFormerDecoderHead(in_channels, embed_dim, num_classes, num_refine_blocks=n_blocks))
-            self.head_configs.append((embed_dim, n_blocks))
-        self.heads = nn.ModuleList(heads)
-        self.M = len(heads)
-        self.load_state_dict(state_dict)
-
-    def forward(self, x):
-        return torch.stack([head(x) for head in self.heads])
 
 
 # ---------------------------------------------------------------------------------------------
@@ -266,7 +235,7 @@ def main():
     if args.pipeline == "finetuned":
         if not (args.s2_root and args.ref_root and args.metadata_path):
             p.error("--pipeline finetuned needs --s2_root, --ref_root and --metadata_path")
-        import train_e2e_reben as fte
+        import training.train_e2e_reben as fte
         from utils.dataset_e2e import load_reben_splits
         args._waves = fte.S2_WAVES
         _, _, test_ds = load_reben_splits(

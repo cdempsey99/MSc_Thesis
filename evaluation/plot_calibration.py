@@ -16,7 +16,7 @@ confidence, class-wise ECE) and, with several inputs, an overlay figure comparin
 
 Panel (b) and the ECE / mass numbers use the exact per-bin sums over every scored pixel; (a) and (c) use
 the ~5M-pixel AUROC sample. Usage:
-    python plot_calibration.py results/calibration/*.npz --labels AS1 AS2 ... --classes reben --out_dir results/calibration_plots
+    python -m evaluation.plot_calibration results/calibration/*.npz --labels AS1 AS2 ... --classes reben --out_dir results/calibration_plots
 """
 import argparse
 import csv

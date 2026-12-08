@@ -59,7 +59,7 @@ from torch.utils.data import DataLoader, Subset
 from configs.config import CHECKPOINT_DIR
 from models.ensemble import StudentHead, VariationalBottleneck, VBEvalWrapper
 from models.encoder import initialize_clay_encoder_partial_unfreeze, get_encoder_representation_partial, REBEN_GSD
-from posthoc_ensemble_reben import InferredDecoder
+from models.inferred_decoder import InferredDecoder
 from utils.misc import log_msg, auroc_pixels_per_batch, auroc_pixel_sample
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")

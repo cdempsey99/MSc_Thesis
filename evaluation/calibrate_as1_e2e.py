@@ -65,7 +65,7 @@ from utils.misc import log_msg, fit_temperature, auroc_pixels_per_batch, auroc_p
 from utils.visualisation import plot_reliability_diagram
 from models.ensemble import DecoderEnsemble
 from models.encoder import initialize_clay_encoder_partial_unfreeze, get_encoder_representation_partial, REBEN_GSD
-from reeval_auroc import _Tracker
+from evaluation.reeval_auroc import _Tracker
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 

@@ -11,11 +11,11 @@ estimate.
 Usage:
     # Frozen-embeddings decoder only (FBP AS1-AS4, reBEN frozen) — encoder isn't
     # part of the training loop here, embeddings are pre-baked.
-    python profile_flops.py --mode decoder_only --ensemble_size 10 --decoder_embed_dim 512 \
+    python -m utils.profile_flops --mode decoder_only --ensemble_size 10 --decoder_embed_dim 512 \
         --num_classes 25 --batch_size 16 --include_student
 
     # Full e2e (reBEN/SAR finetuned) — encoder is trained jointly.
-    python profile_flops.py --mode e2e --n_unfrozen_blocks 4 --ensemble_size 1 \
+    python -m utils.profile_flops --mode e2e --n_unfrozen_blocks 4 --ensemble_size 1 \
         --decoder_embed_dim 512 --num_classes 20 --in_channels 2 --batch_size 16
 """
 import argparse
