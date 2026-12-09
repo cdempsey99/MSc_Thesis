@@ -1,4 +1,4 @@
-# MSc Thesis: Uncertainty-Aware Semantic Segmentation with Decoder Ensembles and Distillation
+# Efficient Uncertainty Quantification in Earth Observation via Diversity-Enforced Decoder Ensembles and Knowledge Distillation
 
 Shared Clay encoder with M diverse decoder heads, distilled into a single Dirichlet (EnDD) student,
 for semantic segmentation of Earth observation imagery (FBP, reBEN Sentinel-2, reBEN Sentinel-1).
