@@ -8,20 +8,6 @@ from utils.misc import *
 import json
 import numpy as np
 
-# Fn to ingest FBP images, taking the image found at 'path'
-def ingest_fbp_patch(path, x_offset=1000, y_offset=1000):
-    with rasterio.open(path) as src:
-        win = Window(x_offset, y_offset, 224, 224)
-        img = src.read([1, 2, 3], window=win).astype(np.float32)
-
-        mean = np.array([80.53, 118.39, 115.69]).reshape(3, 1, 1)
-        std = np.array([58.25, 65.24, 63.92]).reshape(3, 1, 1)
-        img = (img - mean) / std
-
-        img_tensor = torch.from_numpy(img).float()
-
-    return img_tensor.unsqueeze(0)
-
 def ingest_paired_patch(img_path, mask_path, x, y):
     with rasterio.open(img_path) as src:
         win = Window(x, y, 224, 224)

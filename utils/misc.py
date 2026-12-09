@@ -70,37 +70,6 @@ def get_ece(y_pred, y_true, unc_map_flat, save_name="reliability_diagram"):
 
     return ece
 
-# Fn to calculate the JS divergence between
-# Maybe TODO : this is calculating the mean and comparing all heads to that, is that the best?
-# Ok I think it is for the moment anyway
-# Fn to compute pairwise Jenson Shannon Divergence between M decoder heads
-# all_preds : [M, B, C, H, W] tensor
-def js_divergence_loss_old(all_preds):
-    # all_preds shape: [M, B, C, H, W]
-    M = all_preds.shape[0]
-
-    # Softmax to get probabilities
-    all_probs = torch.softmax(all_preds, dim=2)
-
-    # Get mean distribution
-    # Take average across M heads
-    mean_probs = torch.mean(all_probs, dim=0)
-    log_mean_probs = torch.log(mean_probs + 1e-10)
-
-    # Calculate KL div of each head wrt to the mean
-    # using F.kl_div
-    total_kl = 0
-    for i in range(M):
-        # F.kl_div(input, target) where input is log-space
-        #p_i = all_probs[i]
-        #total_kl += F.kl_div(log_mean_probs, p_i, reduction="batchmean", log_target=False)
-        kl = F.kl_div(log_mean_probs, all_probs[i], reduction="sum")
-        # Divide by (Batch * #pixels) to get the avg per pixel
-        total_kl += kl / (all_probs.size(1) * all_probs.size(3) * all_probs.size(4))
-
-    return total_kl / M
-
-
 def js_divergence_loss(all_preds, release_cache=True):
     # release_cache: call torch.cuda.empty_cache() after every head pair. Works around allocator
     # fragmentation OOMs (removing it OOM'd in July - commits 4d2dfc4/88826f8/bb501f1, most likely
@@ -365,39 +334,6 @@ def compute_class_weights(train_loader, num_classes, ignore_index=0):
     return weights
 
 
-# Fn to calculate some metrics for accuracy and uncertainty
-# TODO : These could probably be upgraded in future
-def evaluate_metrics(class_map, ground_truth, unc_map):
-
-    # 1. Ensure ground_truth is a 2D numpy array [224, 224]
-    # and not [1, 224, 224]
-    if torch.is_tensor(ground_truth):
-        ground_truth = ground_truth.squeeze().cpu().numpy()
-    else:
-        ground_truth = ground_truth.squeeze()
-
-    # Flatten arrays and filter out unlabelled pixels
-    y_true = ground_truth[ground_truth != 0]
-    y_pred = class_map[ground_truth != 0]
-    unc_map_flat = unc_map[ground_truth != 0]
-
-    # Calculate mIoU
-    miou = jaccard_score(y_true, y_pred, average="macro", labels=np.unique(y_true))
-
-    # Also overall accuracy
-    overall_accuracy = (y_true == y_pred).mean()
-
-    # Average Uncertainty
-    # what are the units of uncertainty here?
-    avg_unc = np.mean(unc_map[ground_truth != 0])
-
-    # Expected Calibration Error
-    ece = get_ece(y_pred, y_true, unc_map_flat)
-
-    log_msg(f"mIoU : {miou} | Overall Accuracy : {overall_accuracy} | Average Uncertainty : {avg_unc} | ECE : {ece} ")
-
-    return miou, overall_accuracy, avg_unc, ece
-
 # Fn to evaluate trained model
 def get_decoder_output_maps(trained_decoder_model, grid_features, save_name="heads_predictions"):
     # Evaluation
@@ -432,7 +368,6 @@ def get_decoder_output_maps(trained_decoder_model, grid_features, save_name="hea
         current_time = datetime.now().strftime("%Y%m%d%H%M")
         full_file_path = os.path.join(save_path, f"ensemble_heads_{save_name}_{current_time}.png")
         plt.savefig(full_file_path, bbox_inches='tight', dpi=150)
-        # plt.show()
         plt.close()
 
         # Always calculate these regardless of M
@@ -1157,36 +1092,6 @@ def evaluate_error_localization(compute_fn, test_loader, args, run_name="error_l
 
     return _log_and_save_error_localization(who, total_stats, epi_stats, run_name)
 
-
-# Unsure if this is a good idea or not
-# Fn to make sure we initialise weights with very small values to ensure some class doesn't accidentally start off as
-# being picked and then the model becomes confident on this class only because of a random fluctuation
-def init_weights(m):
-
-    if isinstance(m, nn.Conv2d) or isinstance(m, nn.Linear):
-        # Initialise with mean 0 and std very low
-        nn.init.normal_(m.weight, std=0.01)
-        if m.bias is not None:
-            nn.init.constant_(m.bias, 0)
-
-
-def get_random_batch(loader, device):
-    """
-        Grabs a random batch from the provided DataLoader.
-        """
-    # 1. Pick a random index based on the number of batches
-    random_idx = random.randint(0, len(loader) - 1)
-
-    # 2. Iterate through until we hit that index
-    for i, (images, targets) in enumerate(loader):
-        if i == random_idx:
-            # Send to device (HPC/GPU ready)
-            test_images = images.to(device)
-            test_targets = targets.to(device)
-            return test_images, test_targets
-
-    # Fallback just in case (shouldn't happen)
-    return next(iter(loader))
 
 # fn to save checkpoints of the model so as not to lose too much progress
 def save_checkpoint(state, out_dir, filename="last_checkpoint.pth"):

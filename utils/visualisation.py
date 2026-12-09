@@ -5,7 +5,6 @@ import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
 from configs.config import *
 from scipy.ndimage import gaussian_filter
-#from utils.misc import *
 import json
 
 
@@ -35,100 +34,6 @@ to_np = lambda x: x.cpu().numpy() if isinstance(x, torch.Tensor) else x
 def ensure_dir(path="results"):
     if not os.path.exists(path):
         os.makedirs(path)
-
-# Fn to take the [1, 1024, 28, 28] tensor and produce a heatmap of 'attention'
-def visualise_encoder_output(grid_features, save_name="encoder_heatmap.png"):
-    
-    #base_results_dir = os.getenv("OUT_DIR", "results")
-
-    save_path = os.path.join(BASE_OUT, "heatmaps")
-    ensure_dir(save_path)
-
-    heatmap = grid_features.detach().cpu().mean(dim=1).squeeze()
-
-    # Plotting
-    plt.figure(figsize=(8, 8))
-    plt.imshow(heatmap, cmap='viridis')  # 'viridis' is great for heatmaps
-    plt.colorbar(label='Mean Activation Intensity')
-    plt.title(f"Clay Encoder Feature Map (28x28)\nModel Size: Large | Channels: 1024")
-    plt.xlabel("Spatial Width (Patches)")
-    plt.ylabel("Spatial Height (Patches)")
-
-    # Save logic
-    full_file_path = os.path.join(save_path, save_name)
-    plt.savefig(full_file_path, bbox_inches='tight')
-    # plt.show()
-
-# The 5 pane figure showing the ground truth, class predictions, variance, entropy and mutual information
-def visualise_all_metrics_old(class_map, variance_map, total_entropy, mi_map, ground_truth, hide_unlabelled, save_name="all_metrics"):
-    """
-    Displays a comprehensive 5-pane figure showing
-    ground truth, class prediction, average variance, entropy and mutual information
-    """
-    # Use the env var for the res dir, default to results for Windows setup
-    #base_results_dir = os.getenv("OUT_DIR", "results")
-
-    save_path = os.path.join(BASE_OUT, "metrics")
-    ensure_dir(save_path)
-
-    to_np = lambda x: x.cpu().numpy() if hasattr(x, 'cpu') else x
-
-    # Ensure everything is 2D by removing any leading '1' dimensions
-    # and ensure everything is on the cpu
-    class_map = np.squeeze(to_np(class_map))
-    variance_map = np.squeeze(to_np(variance_map))
-    total_entropy = np.squeeze(to_np(total_entropy))
-    mi_map = np.squeeze(to_np(mi_map))
-    ground_truth = np.squeeze(to_np(ground_truth))
-
-    fig, axes = plt.subplots(1, 5, figsize=(25, 5))
-
-    # 2. Toggle: Grey out unlabelled pixels (where ground_truth == 0)
-    hide_unlabelled = True
-    if hide_unlabelled:
-        # Create a mask of pixels to ignore
-        ignore_mask = (ground_truth == 0)
-
-        # We can use a masked array for the prediction map
-        class_map_np = to_np(class_map)
-        ignore_mask_np = to_np(ignore_mask)
-        class_map_masked = np.ma.masked_where(ignore_mask_np, class_map_np)
-    else:
-        class_map_masked = class_map
-
-    # --- 1. Ground Truth ---
-    axes[0].imshow(ground_truth, cmap='tab20', vmin=0, vmax=24)
-    axes[0].set_title("Ground Truth")
-
-    # --- 2. Predicted Classes ---
-    axes[1].imshow(class_map_masked, cmap='tab20', vmin=0, vmax=24)
-    axes[1].set_title("Predicted Classes")
-
-    # --- 3. Variance Map (Raw Disagreement) ---
-    im2 = axes[2].imshow(variance_map, cmap='magma')
-    axes[2].set_title("Ensemble Variance")
-    fig.colorbar(im2, ax=axes[2], fraction=0.046, pad=0.04)
-
-    # --- 4. Total Entropy (Total Uncertainty) ---
-    # Max value is ln(25) ~ 3.2
-    im3 = axes[3].imshow(total_entropy, cmap='magma', vmin=0, vmax=3.22)
-    axes[3].set_title("Total Entropy (H)")
-    fig.colorbar(im3, ax=axes[3], fraction=0.046, pad=0.04)
-
-    # --- 5. Mutual Information (Epistemic Disagreement) ---
-    im4 = axes[4].imshow(mi_map, cmap='magma')
-    axes[4].set_title("Mutual Information (MI)")
-    fig.colorbar(im4, ax=axes[4], fraction=0.046, pad=0.04)
-
-    for ax in axes:
-        ax.axis('off')
-
-    plt.tight_layout()
-    current_time = datetime.now().strftime("%Y%m%d%H%M")
-    save_name += f"_{current_time}.png"
-    full_file_path = os.path.join(save_path, save_name)
-    plt.savefig(full_file_path, bbox_inches='tight', dpi=300)
-    # plt.show()
 
 def visualise_all_metrics(class_map, variance_map, total_entropy, mi_map,
                           ground_truth, hide_unlabelled, save_name="all_metrics",
@@ -227,20 +132,6 @@ def visualise_all_metrics(class_map, variance_map, total_entropy, mi_map,
     plt.close('all')
 
 
-# Fn to print dictionary of the proportions of each smenatic category in a given ground_truth map
-def display_truth_proportions(ground_truth):
-
-    unique, counts = np.unique(ground_truth.cpu().numpy(), return_counts=True)
-
-    total_pixels = sum(counts)
-    proportions = {}
-    for u, c in zip(unique, counts):
-        proportions[FBP_CLASSES_DICT[int(u)]] = f"{100 * c / total_pixels:.1f}%"
-
-    print("Ground Truth Pixel Fractions for this tile:")
-    print(proportions)
-
-
 # Plot the accuracy versus confidence of the model 
 def plot_reliability_diagram(bin_accs_all, bin_counts=None, save_name="reliability_diagram",
                              bin_confs=None, bin_weights=None):
@@ -252,9 +143,6 @@ def plot_reliability_diagram(bin_accs_all, bin_counts=None, save_name="reliabili
     the mass and the errors sit, not just per-bin accuracy. Without them (older callers, e.g. the
     calibration scripts), falls back to the original single-panel bars at the bin centres. The second
     positional argument is kept only for those older call sites and is not used."""
-
-    # Use env var for results dir, with default results for Windows setup
-    #base_results_dir = os.getenv("OUT_DIR", "results")
 
     save_path = os.path.join(BASE_OUT, "reliability")
     ensure_dir(save_path)
@@ -320,36 +208,7 @@ def plot_reliability_diagram(bin_accs_all, bin_counts=None, save_name="reliabili
     save_name += f"_{current_time}.png"
     full_file_path = os.path.join(save_path, save_name)
     plt.savefig(full_file_path, bbox_inches='tight')
-    # plt.show()
 
-
-# Fn used to plot various accuracy metrics for different values of lambda (diversity hyperparameter)
-def plot_lambda_results(lams, mious, overall_accs, avg_uncs, save_name="lambda_curves.png"):
-
-    ensure_dir("results/lambda_curves")
-
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
-
-    # Plot 1: Accuracy Metrics
-    ax1.plot(lams, mious, marker='o', label='mIoU', color='blue')
-    ax1.plot(lams, overall_accs, marker='s', label='Overall Acc', color='green')
-    ax1.set_xlabel('Lambda (Diversity Penalty)')
-    ax1.set_ylabel('Score (0-1)')
-    ax1.set_title('Accuracy vs. Lambda')
-    ax1.legend()
-    ax1.grid(True, linestyle='--', alpha=0.6)
-
-    # Plot 2: Uncertainty Metric
-    ax2.plot(lams, avg_uncs, marker='^', label='Avg Uncertainty', color='red')
-    ax2.set_xlabel('Lambda (Diversity Penalty)')
-    ax2.set_ylabel('Mean Variance')
-    ax2.set_title('Uncertainty vs. Lambda')
-    ax2.legend()
-    ax2.grid(True, linestyle='--', alpha=0.6)
-
-    plt.tight_layout()
-    plt.savefig(os.path.join("results/lambda_curves", save_name), bbox_inches='tight')
-    # plt.show()
 
 def visualise_student_uncertainty(class_map, total_entropy, aleatoric, epistemic, alpha0_map,
                                    ground_truth, hide_unlabelled, save_name="student_unc",

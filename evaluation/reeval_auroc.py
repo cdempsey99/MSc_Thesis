@@ -19,7 +19,7 @@ utils.misc.evaluate_test_set, over all labelled pixels.
 
 --pipeline finetuned : reBEN optical, train_e2e_reben.py checkpoints (decoder + encoder)
 --pipeline sar       : reBEN SAR, train_e2e_reben_sar.py checkpoints (decoder + encoder)
---pipeline frozen    : reBEN optical frozen encoder, train_decoders_reben.py checkpoints (decoder only,
+--pipeline frozen    : reBEN optical frozen encoder, checkpoints from the removed train_decoders_reben.py (decoder only,
                        on the baked embeddings)
 --pipeline fbp       : FBP frozen encoder, train_decoders.py checkpoints (decoder only, on the baked
                        embeddings; per-head variational-bottleneck checkpoints are routed through

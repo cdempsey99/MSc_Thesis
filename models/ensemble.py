@@ -4,49 +4,6 @@ import torch.nn.functional as F
 from configs.config import *
 
 
-# Note the choice of decoder embedding dim of 256 is arbitrary
-class SegFormerDecoderHeadOld(nn.Module):
-
-    def __init__(self, in_channels=1024, embed_dim=256, num_classes=NUM_CLASSES, p_drop=0.1):
-        super().__init__()
-
-        # 1024 -> 256 using a 2dconv as Pointwise MLP
-        self.linear_fusion = nn.Conv2d(in_channels, embed_dim, kernel_size=1)
-        self.activation1 = nn.GELU()
-
-        # Spatial Context Layer (3x3 conv): 256 -> 256
-        self.spatial_refine = nn.Conv2d(embed_dim, embed_dim, kernel_size=3, padding=1)
-        self.bn2 = nn.BatchNorm2d(embed_dim)
-        self.activation2 = nn.GELU()
-
-        # Dropout layer
-        self.dropout = nn.Dropout2d(p=p_drop)
-
-        # Classifier: 256 -> 24
-        self.classifier = nn.Conv2d(embed_dim, num_classes, kernel_size=1)
-
-        # Learnable upsampling
-        # use groups=num_classes so each class channels upscales independently
-        #self.learnable_upsample = nn.ConvTranspose2d(num_classes, num_classes, kernel_size=8, stride=8, groups=num_classes)
-
-    def forward(self, x):
-        # x starts as [1, 1024, 28, 28]
-        x = self.linear_fusion(x)
-        x = self.activation1(x)
-        x = self.spatial_refine(x)
-        x = self.bn2(x)
-        x = self.activation2(x)
-        x = self.dropout(x)
-        x = self.classifier(x)
-        #x = self.learnable_upsample(x)
-
-        # Upsampling, we stretch the 24 outputs back to the 224 x 224 of the original image
-        # TODO : Change this to learnable weights?
-        x = F.interpolate(x, size=(224, 224), mode='bilinear', align_corners=False)
-        
-        return x
-
-
 class SegFormerDecoderHead(nn.Module):
 
     def __init__(self, in_channels=1024, embed_dim=512, num_classes=NUM_CLASSES, p_drop=0.1, num_refine_blocks=2):

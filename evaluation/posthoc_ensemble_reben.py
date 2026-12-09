@@ -14,10 +14,8 @@ like a normal M-head ensemble. Use cases:
   - a head subset of one jointly trained run (e.g. 3 of the 5 AS2 heads, for an M-matched control)
   - a single run on its own (sanity check: must reproduce that run's logged test numbers)
 
---pipeline finetuned: members are train_e2e_reben.py runs (<run>_best_encoder.pth + _best_decoder.pth);
-    each member runs its OWN encoder. Evaluated with train_e2e_reben.evaluate_test_set_reben.
---pipeline frozen: members are train_decoders_reben.py runs (<run>_best_decoder.pth only), all on the
-    same baked embeddings. Evaluated with train_decoders_reben.evaluate_baked_reben.
+Members are train_e2e_reben.py runs (<run>_best_encoder.pth + _best_decoder.pth); each member runs
+its OWN encoder. Evaluated with train_e2e_reben.evaluate_test_set_reben.
 
 Decoder architecture (M, per-head width/depth, arch var or not) is inferred from each checkpoint's
 state_dict, so members with different configurations can be mixed.
@@ -34,11 +32,6 @@ Usage (fine-tuned, 3 separately trained AS1 runs):
         --member AS1_reben_LR_cosine_run2_20261007_0715 \
         --member AS1_reben_LR_cosine_run3_20261007_0716 \
         --run_name POSTHOC_ft_AS1x3
-
-Usage (frozen, 3 separately trained frozen AS1 runs):
-    python -m evaluation.posthoc_ensemble_reben --pipeline frozen --embedding_dir $EMBED_DIR --max_patches 25000 \
-        --member AS1_frozen_reben_run1_20261007_1220 --member AS1_frozen_reben_run2_20261007_1220 \
-        --member AS1_frozen_reben_run3_20261007_1220 --run_name POSTHOC_frozen_AS1x3
 """
 import argparse
 import json
@@ -65,9 +58,8 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # existing evaluators
 # ---------------------------------------------------------------------------------------------
 class PostHocEnsemble(nn.Module):
-    """For --pipeline finetuned, forward() takes raw images and runs every member's own encoder
-    (through the real get_encoder_representation_partial); for --pipeline frozen it takes the baked
-    features directly. Either way it returns the selected heads of all members stacked along dim 0."""
+    """forward() takes raw images and runs every member's own encoder (through the real
+    get_encoder_representation_partial), then returns the selected heads of all members stacked along dim 0."""
 
     def __init__(self, members, encoder_fn=None, waves=None):
         super().__init__()
@@ -195,7 +187,8 @@ def unanimous_error_breakdown(model, loader, num_classes, run_name, top_k=10):
 # ---------------------------------------------------------------------------------------------
 def main():
     p = argparse.ArgumentParser(description="Post-hoc ensemble evaluation of trained reBEN checkpoints")
-    p.add_argument("--pipeline", choices=["finetuned", "frozen"], required=True)
+    p.add_argument("--pipeline", choices=["finetuned"], default="finetuned",
+                   help="Kept for old commands; the frozen reBEN pipeline was removed")
     p.add_argument("--member", action="append", required=True,
                    help="RUN_NAME (with timestamp, as in the checkpoint filename) optionally followed by "
                         ":h1,h2,... to use only those heads. Repeat for each member.")
@@ -219,9 +212,7 @@ def main():
                         "test, e.g. Portugal). Same max_patches semantics: first max_patches//5 of them.")
     p.add_argument("--exclude_test_countries", nargs="+", default=None,
                    help="Finetuned only: drop these countries from the test patches (in-distribution reference "
-                        "for a model trained with train_e2e_reben_country.py --exclude_countries)")
-    # frozen pipeline
-    p.add_argument("--embedding_dir", type=str)
+                        "for a model trained on the remaining countries)")
     p.add_argument("--skip_unanimous", action="store_true", help="Skip the extra unanimous-error pass")
     args = p.parse_args()
 
@@ -257,23 +248,6 @@ def main():
             fte.evaluate_test_set_reben(nn.Identity(), model, test_loader, args, run_name=args.run_name)
         finally:
             fte.get_encoder_representation_partial = real_encoder_fn
-    else:
-        if not args.embedding_dir:
-            p.error("--pipeline frozen needs --embedding_dir")
-        if args.test_countries or args.exclude_test_countries:
-            p.error("--test_countries / --exclude_test_countries are only supported for --pipeline finetuned")
-        import train_decoders_reben as frz
-        from utils.dataset_e2e import BakedReBENDataset
-        args._waves = None
-        test_ds = BakedReBENDataset(Path(args.embedding_dir), split="test", augment=False)
-        if args.max_patches:
-            test_ds = torch.utils.data.Subset(test_ds, range(min(args.max_patches // 5, len(test_ds))))
-        model = build_members(args, encoder_fn=None)
-        test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False,
-                                 num_workers=args.num_workers, pin_memory=True)
-        log_msg(f"Post-hoc ensemble: {len(args.member)} member(s), M={model.M} heads in total, "
-                f"{len(test_ds)} test patches")
-        frz.evaluate_baked_reben(model, test_loader, args, run_name=args.run_name)
 
     if not args.skip_unanimous and model.M > 1:
         unanimous_error_breakdown(model, test_loader, args.num_classes, args.run_name)

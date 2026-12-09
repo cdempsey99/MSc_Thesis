@@ -109,8 +109,6 @@ def train_model(decoder_model, train_loader, val_loader, criterion, optimizer, i
                 student_model=None, student_optimizer=None, student_scheduler=None, flops_profile=None,
                 bottleneck=None, bagged_train_loaders=None):
     num_epochs = input_dict["num_epochs"]
-    #lambda_div = input_dict["lambda_div"]
-    #enforce_diversity = input_dict["enforce_diversity"]
     resume = input_dict["resume"]
     diversity_methods = input_dict.get("diversity_methods", [])
     lam_jsd = input_dict.get("lam_jsd", 0.0)
@@ -277,8 +275,6 @@ def train_model(decoder_model, train_loader, val_loader, criterion, optimizer, i
 
     for epoch in range(start_epoch, num_epochs):
         log_msg(f"Starting epoch {epoch+1}...")
-        #epoch_task_loss = 0
-        #epoch_div_loss = 0
         epoch_task_loss = 0
         epoch_jsd_loss = 0
         epoch_pearson_loss = 0
@@ -394,15 +390,6 @@ def train_model(decoder_model, train_loader, val_loader, criterion, optimizer, i
                 # small differences between heads' probabilities, where fp16 rounding would matter.
                 all_preds = all_preds.float()
 
-                #div_loss = 0
-                #if enforce_diversity:
-                    # Various diversity options
-                #    div_loss = js_divergence_loss(all_preds)
-                    #div_loss = pearson_diversity_loss(all_preds)
-
-                # Make sure that for all diversity options, more loss is a bad thing, as our sign convention below needs to be respected
-                # total_loss = task_loss + (lambda_div * div_loss)
-
                 div_loss_jsd = 0.0
                 div_loss_pearson = 0.0
                 div_loss_orth = 0.0
@@ -489,9 +476,6 @@ def train_model(decoder_model, train_loader, val_loader, criterion, optimizer, i
         train_phase_time = time.perf_counter() - train_phase_start
         log_msg(f"Train phase: {train_phase_time:.1f}s | {train_phase_time / max(n_steps, 1):.4f} s/batch ({n_steps} batches)")
 
-        #avg_task = epoch_task_loss / len(train_loader)
-        #avg_div = epoch_div_loss / len(train_loader)
-        #loss_history["train"].append(avg_task)
         # Divide by n_valid_batches, not the fixed n_steps, so any batches skipped this epoch
         # (non-finite loss guard, non-bagged path only) don't silently dilute the reported average.
         avg_denom = max(n_valid_batches, 1)
@@ -681,8 +665,6 @@ def full_decoder_training_run(input_dict, train_loader, val_loader=None, bagged_
     architecture_variation = input_dict.get("architecture_variation", False)
     this_ensemble = DecoderEnsemble(ensemble_size, in_channels, embed_dim, num_classes,
                                      architecture_variation=architecture_variation)
-    # Leaving this in for now as I'm not sure if it is a good idea or not
-    #this_ensemble.apply(init_weights)
     this_ensemble.to(DEVICE)
     if architecture_variation:
         log_msg(

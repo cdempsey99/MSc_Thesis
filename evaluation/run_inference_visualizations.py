@@ -77,7 +77,7 @@ def _student_uncertainty_full(alphas):
 
 
 def _build_fbp_test_dataset(data_dir, patch_size, stride, max_images):
-    """Mirrors train_decoders.py's / reeval_vb_checkpoint_frozen.py's split exactly (same glob,
+    """Mirrors train_decoders.py's split exactly (same glob,
     same seed=42 shuffle, same 70/15/15 cut) - only the test portion is needed here."""
     from utils.dataset import BakedFeatureDataset
     embedding_dir = Path(data_dir) / "embeddings" / "fbp" / "clay_v1" / f"patch{patch_size}_stride{stride}"
