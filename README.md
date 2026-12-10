@@ -1,7 +1,7 @@
 # Efficient Uncertainty Quantification in Earth Observation via Diversity-Enforced Decoder Ensembles and Knowledge Distillation
 
-Shared Clay encoder with M diverse decoder heads, distilled into a single Dirichlet (EnDD) student,
-for semantic segmentation of Earth observation imagery (FBP, reBEN Sentinel-2, reBEN Sentinel-1).
+A shared Clay encoder feeds M diverse decoder heads, which are then distilled into a single Dirichlet (EnDD) student
+for semantic segmentation of Earth observation imagery (FBP, reBEN Sentinel-2 and reBEN Sentinel-1).
 
 ## Layout
 
@@ -16,15 +16,15 @@ for semantic segmentation of Earth observation imagery (FBP, reBEN Sentinel-2, r
     conda env create -f environment.yml
     conda activate thesis_env
 
-Optionally set `OUT_DIR` to choose where checkpoints, logs and metrics are written (defaults to the repository root).
+You can optionally set `OUT_DIR` to control where checkpoints, logs and metrics are saved (the default is the repository root).
 
 ## Running
 
-Run everything as a module from the repository root:
+All scripts are run as modules from the repository root:
 
     python -m training.train_e2e_reben --help
     python -m evaluation.reeval_auroc --help
 
-FBP uses a frozen encoder: run `training.extract_embeddings` first, then `training.train_decoders`.
-reBEN and SAR fine-tune the encoder end to end (`training.train_e2e_reben`, `training.train_e2e_reben_sar`).
-Pass `--train_student` to train the student alongside the ensemble.
+FBP keeps the encoder frozen, so run `training.extract_embeddings` first and then `training.train_decoders`.
+For reBEN and SAR the encoder is fine-tuned end to end (`training.train_e2e_reben`, `training.train_e2e_reben_sar`).
+Add `--train_student` to train the student together with the ensemble.
